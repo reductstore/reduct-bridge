@@ -39,6 +39,10 @@ batch_max_interval_ms = 1000
 # Set to 0 to disable periodic resend.
 attachments_resend_interval_ms = 300000
 
+# Optional: package JSON records from each entry as MCAP files.
+[remotes.reduct.local.mcap]
+enabled = true
+
 # Optional: create the bucket on startup if it does not exist.
 # Omit this table to require the bucket to exist before starting reduct-bridge.
 [remotes.reduct.local.create_bucket]
@@ -55,6 +59,9 @@ quota_size = "1GB"
 ## Runtime Notes
 
 - Records are buffered and flushed by count, size, or interval.
+- Enable `[remotes.reduct.<name>.mcap]` to store `application/json` and `application/*+json` records as MCAP files.
+- Each MCAP file contains its source payload, labels, and original sample timestamp. Different payload shapes use separate JSON schemas and MCAP channels.
+- Records without a JSON content type, and malformed JSON records, continue to be stored directly.
 - `attachments_resend_interval_ms` defaults to `300000` (enabled). Set it to `0` to disable periodic attachment resend.
 - The resend loop writes only missing attachment keys for entries already observed by this running bridge instance.
 - Invalid batching values (`0`) are not allowed.
