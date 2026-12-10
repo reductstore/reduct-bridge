@@ -28,7 +28,8 @@ use reduct_rs::{
     Bucket, ErrorCode, QuotaType, RecordBuilder, ReductClient, WriteRecordBatchBuilder,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+#[cfg(any(feature = "ros1", feature = "ros2"))]
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use tokio::sync::mpsc::channel;
@@ -100,9 +101,68 @@ fn default_quota_type() -> QuotaType {
     QuotaType::NONE
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct McapSchema {
+    topic: String,
+    name: String,
+    schema_encoding: &'static str,
+    message_encoding: &'static str,
+    content_type: &'static str,
+    data: Vec<u8>,
+}
+
+impl McapSchema {
+    fn matches_content_type(&self, content_type: Option<&str>) -> bool {
+        content_type == Some(self.content_type)
+    }
+
+    #[cfg(any(feature = "ros1", feature = "ros2"))]
+    fn from_attachment(attachment: &Attachment) -> Option<Self> {
+        if attachment.key != SCHEMA_ATTACHMENT_KEY {
+            return None;
+        }
+
+        let (schema_encoding, message_encoding, content_type) =
+            match attachment.payload.get("encoding").and_then(Value::as_str) {
+                Some("ros1") => ("ros1msg", "ros1", "application/ros1"),
+                Some("cdr") => ("ros2msg", "cdr", "application/cdr"),
+                _ => return None,
+            };
+        let topic = attachment
+            .payload
+            .get("topic")
+            .and_then(Value::as_str)?
+            .to_string();
+        let name = attachment
+            .payload
+            .get("schema_name")
+            .and_then(Value::as_str)?
+            .to_string();
+        let data = attachment
+            .payload
+            .get("schema")
+            .and_then(Value::as_str)?
+            .as_bytes()
+            .to_vec();
+        if topic.is_empty() || name.is_empty() || data.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            topic,
+            name,
+            schema_encoding,
+            message_encoding,
+            content_type,
+            data,
+        })
+    }
+}
+
 struct McapBatch {
     entry_name: String,
     writer: Writer<Cursor<Vec<u8>>>,
+    channel_id: u16,
     timestamp_us: Option<u64>,
     record_count: usize,
     payload_size: usize,
@@ -110,10 +170,20 @@ struct McapBatch {
 }
 
 impl McapBatch {
-    fn new(entry_name: impl Into<String>) -> Result<Self, Error> {
+    fn new(entry_name: impl Into<String>, schema: McapSchema) -> Result<Self, Error> {
+        let mut writer = Writer::new(Cursor::new(Vec::new()))?;
+        let schema_id = writer.add_schema(&schema.name, schema.schema_encoding, &schema.data)?;
+        let channel_id = writer.add_channel(
+            schema_id,
+            &schema.topic,
+            schema.message_encoding,
+            &BTreeMap::new(),
+        )?;
+
         Ok(Self {
             entry_name: entry_name.into(),
-            writer: Writer::new(Cursor::new(Vec::new()))?,
+            writer,
+            channel_id,
             timestamp_us: None,
             record_count: 0,
             payload_size: 0,
@@ -122,36 +192,18 @@ impl McapBatch {
     }
 
     fn append(&mut self, record: &Record) -> Result<(), Error> {
-        let payload = serde_json::from_slice::<Value>(&record.content)
-            .map_err(|err| anyhow!("Failed to parse JSON record for MCAP batch: {err}"))?;
-        let message = json!({
-            "data": payload,
-            "labels": &record.labels,
-        });
-        let schema = json_schema(&message);
-        let schema = serde_json::to_vec(&schema)?;
-        let schema_id = self
-            .writer
-            .add_schema(&self.entry_name, "jsonschema", &schema)?;
-        let mut metadata = BTreeMap::new();
-        if let Some(content_type) = &record.content_type {
-            metadata.insert("content_type".to_string(), content_type.clone());
-        }
-        let channel_id = self
-            .writer
-            .add_channel(schema_id, &self.entry_name, "json", &metadata)?;
         let timestamp_ns = record
             .timestamp_us
             .checked_mul(1_000)
             .ok_or_else(|| anyhow!("MCAP timestamp exceeds nanosecond precision range"))?;
         self.writer.write_to_known_channel(
             &MessageHeader {
-                channel_id,
+                channel_id: self.channel_id,
                 sequence: self.sequence,
                 log_time: timestamp_ns,
                 publish_time: timestamp_ns,
             },
-            &serde_json::to_vec(&message)?,
+            &record.content,
         )?;
         self.timestamp_us.get_or_insert(record.timestamp_us);
         self.record_count += 1;
@@ -175,46 +227,6 @@ impl McapBatch {
             content_type: Some("application/x-mcap".to_string()),
             labels: HashMap::new(),
         })
-    }
-}
-
-fn is_json_record(record: &Record) -> bool {
-    record.content_type.as_deref().is_some_and(|content_type| {
-        let media_type = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        media_type == "application/json" || media_type.ends_with("+json")
-    })
-}
-
-fn json_schema(value: &Value) -> Value {
-    match value {
-        Value::Null => json!({"type": "null"}),
-        Value::Bool(_) => json!({"type": "boolean"}),
-        Value::Number(number) if number.is_i64() || number.is_u64() => {
-            json!({"type": "integer"})
-        }
-        Value::Number(_) => json!({"type": "number"}),
-        Value::String(_) => json!({"type": "string"}),
-        Value::Array(items) => json!({
-            "type": "array",
-            "items": {"oneOf": items.iter().map(json_schema).collect::<Vec<_>>()},
-        }),
-        Value::Object(fields) => {
-            let properties = fields
-                .iter()
-                .map(|(name, value)| (name.clone(), json_schema(value)))
-                .collect::<BTreeMap<_, _>>();
-            json!({
-                "type": "object",
-                "properties": properties,
-                "required": fields.keys().collect::<Vec<_>>(),
-                "additionalProperties": false,
-            })
-        }
     }
 }
 
@@ -488,6 +500,10 @@ impl RemoteInstanceLauncher for ReductInstance {
             debug!("Reduct worker task started for {}", cfg.url);
             let mut batch = bucket.write_record_batch();
             let mut mcap_batches = HashMap::<String, McapBatch>::new();
+            #[cfg(any(feature = "ros1", feature = "ros2"))]
+            let mut mcap_schemas = HashMap::<String, McapSchema>::new();
+            #[cfg(not(any(feature = "ros1", feature = "ros2")))]
+            let mcap_schemas = HashMap::<String, McapSchema>::new();
             let mut flush_ticker = interval(Duration::from_millis(cfg.batch_max_interval_ms));
             flush_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
@@ -514,26 +530,29 @@ impl RemoteInstanceLauncher for ReductInstance {
                     maybe_message = rx.recv() => {
                         match maybe_message {
                             Some(Message::Data(record)) => {
-                                if cfg.mcap.enabled && is_json_record(&record) {
+                                let mcap_schema = if cfg.mcap.enabled {
+                                    mcap_schemas
+                                        .get(&record.entry_name)
+                                        .filter(|schema| schema.matches_content_type(record.content_type.as_deref()))
+                                        .cloned()
+                                } else {
+                                    None
+                                };
+                                if let Some(schema) = mcap_schema {
                                     let entry_name = record.entry_name.clone();
                                     let append_result = match mcap_batches.entry(entry_name.clone()) {
                                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                                             entry.get_mut().append(&record)
                                         }
                                         std::collections::hash_map::Entry::Vacant(entry) => {
-                                            let mut mcap_batch = match McapBatch::new(entry_name.clone()) {
-                                                Ok(mcap_batch) => mcap_batch,
-                                                Err(err) => {
-                                                    warn!("Failed to create MCAP batch for entry '{}': {}", entry_name, err);
-                                                    if let Some(record) = Self::to_reduct_record(&cfg, record) {
-                                                        batch.append_record(record);
-                                                    }
-                                                    continue;
+                                            match McapBatch::new(entry_name.clone(), schema) {
+                                                Ok(mut mcap_batch) => {
+                                                    let result = mcap_batch.append(&record);
+                                                    entry.insert(mcap_batch);
+                                                    result
                                                 }
-                                            };
-                                            let result = mcap_batch.append(&record);
-                                            entry.insert(mcap_batch);
-                                            result
+                                                Err(err) => Err(anyhow!("Failed to create MCAP batch: {err}")),
+                                            }
                                         }
                                     };
 
@@ -554,7 +573,7 @@ impl RemoteInstanceLauncher for ReductInstance {
                                                 Self::append_mcap_batch(&cfg, &mut batch, mcap_batch);
                                             }
                                             warn!(
-                                                "Failed to encode JSON record for MCAP batch in entry '{}': {}; writing it as a regular record",
+                                                "Failed to encode ROS record for MCAP batch in entry '{}': {}; writing it as a regular record",
                                                 entry_name, err
                                             );
                                             if let Some(record) = Self::to_reduct_record(&cfg, record) {
@@ -573,6 +592,20 @@ impl RemoteInstanceLauncher for ReductInstance {
                             }
                             #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
                             Some(Message::Attachment(attachment)) => {
+                                #[cfg(any(feature = "ros1", feature = "ros2"))]
+                                if cfg.mcap.enabled {
+                                    if let Some(schema) = McapSchema::from_attachment(&attachment) {
+                                        let entry_name = attachment.entry_name.clone();
+                                        if mcap_schemas.get(&entry_name) != Some(&schema) {
+                                            if let Some(mcap_batch) = mcap_batches.remove(&entry_name) {
+                                                Self::append_mcap_batch(&cfg, &mut batch, mcap_batch);
+                                                Self::flush_batch(&bucket, &mut batch).await;
+                                            }
+                                            mcap_schemas.insert(entry_name, schema);
+                                        }
+                                        continue;
+                                    }
+                                }
                                 #[cfg(any(feature = "ros1", feature = "ros2"))]
                                 let attachment = Self::resolve_attachment_key(&cfg, &bucket, attachment).await;
                                 Self::write_attachment(&cfg, &bucket, &attachment).await;
@@ -761,35 +794,47 @@ enabled = true
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{CreateBucketConfig, McapBatch, McapConfig, ReductInstance, RemoteConfig};
+    use super::{
+        CreateBucketConfig, McapBatch, McapConfig, McapSchema, ReductInstance, RemoteConfig,
+    };
     use crate::message::Record;
     use crate::remote::RemoteInstanceLauncher;
     use bytes::Bytes;
     use bytesize::ByteSize;
     use mcap::io::MessageReader;
     use reduct_rs::QuotaType;
-    use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::io::Cursor;
 
     #[test]
-    fn mcap_batch_preserves_samples_with_distinct_schemas() {
-        let mut batch = McapBatch::new("metrics").expect("create MCAP batch");
+    fn mcap_batch_embeds_ros_schema_and_payloads() {
+        let schema = McapSchema {
+            topic: "/chatter".to_string(),
+            name: "std_msgs/String".to_string(),
+            schema_encoding: "ros1msg",
+            message_encoding: "ros1",
+            content_type: "application/ros1",
+            data: b"string data\n".to_vec(),
+        };
+        assert!(schema.matches_content_type(Some("application/ros1")));
+        assert!(!schema.matches_content_type(Some("application/json")));
+
+        let mut batch = McapBatch::new("chatter", schema).expect("create MCAP batch");
         batch
             .append(&Record {
                 timestamp_us: 1,
-                entry_name: "metrics".to_string(),
-                content: Bytes::from(r#"{"temperature":21.5}"#),
-                content_type: Some("application/json".to_string()),
-                labels: HashMap::from([("source".to_string(), "sensor-a".to_string())]),
+                entry_name: "chatter".to_string(),
+                content: Bytes::from_static(b"\x05\0\0\0hello"),
+                content_type: Some("application/ros1".to_string()),
+                labels: HashMap::new(),
             })
             .expect("append first sample");
         batch
             .append(&Record {
                 timestamp_us: 2,
-                entry_name: "metrics".to_string(),
-                content: Bytes::from(r#"{"online":true}"#),
-                content_type: Some("application/json".to_string()),
+                entry_name: "chatter".to_string(),
+                content: Bytes::from_static(b"\x05\0\0\0world"),
+                content_type: Some("application/ros1".to_string()),
                 labels: HashMap::new(),
             })
             .expect("append second sample");
@@ -799,28 +844,19 @@ mod unit_tests {
             .collect::<Result<Vec<_>, _>>()
             .expect("read MCAP messages");
 
+        let schema = messages[0].channel.schema.as_ref().expect("ROS schema");
         assert_eq!(record.content_type.as_deref(), Some("application/x-mcap"));
         assert_eq!(record.timestamp_us, 1);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].log_time, 1_000);
         assert_eq!(messages[1].log_time, 2_000);
-        assert_eq!(messages[0].channel.topic, "metrics");
-        assert_ne!(
-            messages[0].channel.schema, messages[1].channel.schema,
-            "different JSON field types must use distinct schemas"
-        );
-
-        let payloads = messages
-            .iter()
-            .map(|message| serde_json::from_slice::<Value>(&message.data).expect("JSON payload"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            payloads,
-            vec![
-                json!({"data": {"temperature": 21.5}, "labels": {"source": "sensor-a"}}),
-                json!({"data": {"online": true}, "labels": {}}),
-            ]
-        );
+        assert_eq!(messages[0].channel.topic, "/chatter");
+        assert_eq!(messages[0].channel.message_encoding, "ros1");
+        assert_eq!(schema.name, "std_msgs/String");
+        assert_eq!(schema.encoding, "ros1msg");
+        assert_eq!(schema.data.as_ref(), b"string data\n");
+        assert_eq!(messages[0].data.as_ref(), b"\x05\0\0\0hello");
+        assert_eq!(messages[1].data.as_ref(), b"\x05\0\0\0world");
     }
 
     #[test]
@@ -915,14 +951,17 @@ mod ci_tests {
     use bytes::Bytes;
     use bytesize::ByteSize;
     use futures_util::StreamExt;
+    #[cfg(any(feature = "ros1", feature = "ros2"))]
     use mcap::io::MessageReader;
     #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
     use reduct_rs::ErrorCode;
     use reduct_rs::{QuotaType, ReductClient};
     use rstest::{fixture, rstest};
-    use serde_json::{Value, json};
+    #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
+    use serde_json::json;
     use std::collections::HashMap;
     use std::env;
+    #[cfg(any(feature = "ros1", feature = "ros2"))]
     use std::io::Cursor;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::time::sleep;
@@ -1354,8 +1393,9 @@ mod ci_tests {
             Err(err) => panic!("read attachments: {err:?}"),
         }
     }
+    #[cfg(any(feature = "ros1", feature = "ros2"))]
     #[tokio::test]
-    async fn ci_reductstore_flushes_pending_mcap_batch_on_stop() {
+    async fn ci_reductstore_flushes_pending_ros_mcap_batch_on_stop() {
         let suffix = unique_suffix();
         let bucket_name = format!("it-{suffix}");
         let url = reductstore_url();
@@ -1372,17 +1412,31 @@ mod ci_tests {
         config.mcap.enabled = true;
         let remote = ReductInstance::new(config);
         let runtime = remote.launch().await.expect("launch remote");
+        runtime
+            .tx
+            .send(Message::Attachment(Attachment {
+                entry_name: "entry".to_string(),
+                key: SCHEMA_ATTACHMENT_KEY.to_string(),
+                payload: json!({
+                    "encoding": "ros1",
+                    "topic": "/chatter",
+                    "schema_name": "std_msgs/String",
+                    "schema": "string data\n",
+                }),
+            }))
+            .await
+            .expect("send schema");
         for (timestamp_us, content) in [
-            (10_u64, r#"{"temperature":21.5}"#),
-            (20, r#"{"online":true}"#),
+            (10_u64, b"\x05\0\0\0hello".as_slice()),
+            (20, b"\x05\0\0\0world".as_slice()),
         ] {
             runtime
                 .tx
                 .send(Message::Data(Record {
                     timestamp_us,
                     entry_name: "entry".to_string(),
-                    content: Bytes::from(content),
-                    content_type: Some("application/json".to_string()),
+                    content: Bytes::copy_from_slice(content),
+                    content_type: Some("application/ros1".to_string()),
                     labels: HashMap::new(),
                 }))
                 .await
@@ -1398,6 +1452,7 @@ mod ci_tests {
         let messages = MessageReader::new(Cursor::new(record.bytes().await.expect("record bytes")))
             .collect::<Result<Vec<_>, _>>()
             .expect("read MCAP messages");
+        let schema = messages[0].channel.schema.as_ref().expect("ROS schema");
         assert_eq!(
             messages
                 .iter()
@@ -1405,15 +1460,17 @@ mod ci_tests {
                 .collect::<Vec<_>>(),
             vec![10_000, 20_000]
         );
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| serde_json::from_slice::<Value>(&message.data).expect("JSON payload"))
-                .collect::<Vec<_>>(),
-            vec![
-                json!({"data": {"temperature": 21.5}, "labels": {}}),
-                json!({"data": {"online": true}, "labels": {}}),
-            ]
-        );
+        assert_eq!(messages[0].channel.topic, "/chatter");
+        assert_eq!(messages[0].channel.message_encoding, "ros1");
+        assert_eq!(schema.name, "std_msgs/String");
+        assert_eq!(schema.encoding, "ros1msg");
+        assert_eq!(schema.data.as_ref(), b"string data\n");
+        assert_eq!(messages[0].data.as_ref(), b"\x05\0\0\0hello");
+        assert_eq!(messages[1].data.as_ref(), b"\x05\0\0\0world");
+        match bucket.read_attachments("it/entry").await {
+            Ok(attachments) => assert!(!attachments.contains_key(SCHEMA_ATTACHMENT_KEY)),
+            Err(err) if err.status() == ErrorCode::NotFound => {}
+            Err(err) => panic!("read attachments: {err:?}"),
+        }
     }
 }
