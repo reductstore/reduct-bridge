@@ -43,6 +43,9 @@ attachments_resend_interval_ms = 300000
 [remotes.reduct.local.mcap]
 enabled = true
 
+# Optional: compress MCAP chunks with "zstd" or "lz4". Omit for no compression.
+compression = "zstd"
+
 # Optional: create the bucket on startup if it does not exist.
 # Omit this table to require the bucket to exist before starting reduct-bridge.
 [remotes.reduct.local.create_bucket]
@@ -61,6 +64,7 @@ quota_size = "1GB"
 - Records are buffered and flushed by count, size, or interval.
 - Enable `[remotes.reduct.<name>.mcap]` to store ROS1 and ROS2 records as MCAP files.
 - Each MCAP file embeds the ROS message schema and serialized payloads with their original sample timestamps.
+- Set `mcap.compression` to `zstd` or `lz4` to compress MCAP chunks. Omit it for no compression.
 - When MCAP is enabled, ROS schemas are embedded in MCAP files instead of stored as ReductStore attachments.
 - Records received before their ROS schema, and non-ROS records, continue to be stored directly.
 - `attachments_resend_interval_ms` defaults to `300000` (enabled). Set it to `0` to disable periodic attachment resend.

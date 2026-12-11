@@ -23,7 +23,7 @@ use crate::runtime::ComponentRuntime;
 use anyhow::{Error, anyhow, bail};
 use bytesize::ByteSize;
 use log::{debug, info, warn};
-use mcap::{Writer, records::MessageHeader};
+use mcap::{Compression, WriteOptions, Writer, records::MessageHeader};
 use reduct_rs::{
     Bucket, ErrorCode, QuotaType, RecordBuilder, ReductClient, WriteRecordBatchBuilder,
 };
@@ -62,11 +62,29 @@ pub struct RemoteConfig {
     pub create_bucket: Option<CreateBucketConfig>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum McapCompression {
+    Zstd,
+    Lz4,
+}
+
+impl McapCompression {
+    fn into_mcap(self) -> Compression {
+        match self {
+            Self::Zstd => Compression::Zstd,
+            Self::Lz4 => Compression::Lz4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McapConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub compression: Option<McapCompression>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -170,8 +188,14 @@ struct McapBatch {
 }
 
 impl McapBatch {
-    fn new(entry_name: impl Into<String>, schema: &McapSchema) -> Result<Self, Error> {
-        let mut writer = Writer::new(Cursor::new(Vec::new()))?;
+    fn new(
+        entry_name: impl Into<String>,
+        schema: &McapSchema,
+        compression: Option<McapCompression>,
+    ) -> Result<Self, Error> {
+        let mut writer = WriteOptions::new()
+            .compression(compression.map(McapCompression::into_mcap))
+            .create(Cursor::new(Vec::new()))?;
         let schema_id = writer.add_schema(&schema.name, schema.schema_encoding, &schema.data)?;
         let channel_id = writer.add_channel(
             schema_id,
@@ -544,7 +568,11 @@ impl RemoteInstanceLauncher for ReductInstance {
                                         mcap_batch.append(&record)
                                     } else {
                                         let entry_name = record.entry_name.clone();
-                                        match McapBatch::new(entry_name.clone(), schema) {
+                                        match McapBatch::new(
+                                            entry_name.clone(),
+                                            schema,
+                                            cfg.mcap.compression,
+                                        ) {
                                             Ok(mut mcap_batch) => {
                                                 let result = mcap_batch.append(&record);
                                                 mcap_batches.insert(entry_name, mcap_batch);
@@ -662,7 +690,7 @@ impl RemoteInstanceLauncher for ReductInstance {
 
 #[cfg(test)]
 mod config_tests {
-    use super::RemoteConfig;
+    use super::{McapCompression, RemoteConfig};
     use crate::cfg::{find_named_entry, parse_entry};
     use bytesize::ByteSize;
     use reduct_rs::QuotaType;
@@ -791,6 +819,21 @@ enabled = true
     }
 
     #[test]
+    fn parses_mcap_zstd_compression() {
+        let cfg = parse_reduct_remote_config(&build_remote_config(
+            r#"
+
+[remotes.reduct.local.mcap]
+enabled = true
+compression = "zstd"
+"#,
+        ))
+        .expect("parse remote config");
+
+        assert_eq!(cfg.mcap.compression, Some(McapCompression::Zstd));
+    }
+
+    #[test]
     fn parses_zero_attachments_resend_interval_as_disabled() {
         let cfg =
             parse_reduct_remote_config(&build_remote_config("attachments_resend_interval_ms = 0"))
@@ -835,7 +878,7 @@ mod unit_tests {
         assert!(schema.matches_content_type(Some("application/ros1")));
         assert!(!schema.matches_content_type(Some("application/json")));
 
-        let mut batch = McapBatch::new("chatter", &schema).expect("create MCAP batch");
+        let mut batch = McapBatch::new("chatter", &schema, None).expect("create MCAP batch");
         batch
             .append(&Record {
                 timestamp_us: 1,
@@ -959,7 +1002,7 @@ mod ci_tests {
     use super::LEGACY_ROS_ATTACHMENT_KEY;
     #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
     use super::SCHEMA_ATTACHMENT_KEY;
-    use super::{CreateBucketConfig, McapConfig, ReductInstance, RemoteConfig};
+    use super::{CreateBucketConfig, McapCompression, McapConfig, ReductInstance, RemoteConfig};
     #[cfg(any(feature = "ros1", feature = "ros2", feature = "mqtt"))]
     use crate::message::Attachment;
     use crate::message::{Message, Record};
@@ -1410,8 +1453,16 @@ mod ci_tests {
         }
     }
     #[cfg(any(feature = "ros1", feature = "ros2"))]
-    #[tokio::test]
-    async fn ci_reductstore_flushes_pending_ros_mcap_batch_on_stop() {
+    async fn assert_ros_mcap_batch(
+        encoding: &str,
+        topic: &str,
+        schema_name: &str,
+        schema_data: &str,
+        content_type: &str,
+        schema_encoding: &str,
+        message_encoding: &str,
+        payloads: &[&[u8]],
+    ) {
         let suffix = unique_suffix();
         let bucket_name = format!("it-{suffix}");
         let url = reductstore_url();
@@ -1426,6 +1477,7 @@ mod ci_tests {
 
         let mut config = remote_config(url, bucket_name.clone(), None, 300_000);
         config.mcap.enabled = true;
+        config.mcap.compression = Some(McapCompression::Zstd);
         let remote = ReductInstance::new(config);
         let runtime = remote.launch().await.expect("launch remote");
         runtime
@@ -1434,25 +1486,22 @@ mod ci_tests {
                 entry_name: "entry".to_string(),
                 key: SCHEMA_ATTACHMENT_KEY.to_string(),
                 payload: json!({
-                    "encoding": "ros1",
-                    "topic": "/chatter",
-                    "schema_name": "std_msgs/String",
-                    "schema": "string data\n",
+                    "encoding": encoding,
+                    "topic": topic,
+                    "schema_name": schema_name,
+                    "schema": schema_data,
                 }),
             }))
             .await
             .expect("send schema");
-        for (timestamp_us, content) in [
-            (10_u64, b"\x05\0\0\0hello".as_slice()),
-            (20, b"\x05\0\0\0world".as_slice()),
-        ] {
+        for (index, content) in payloads.iter().enumerate() {
             runtime
                 .tx
                 .send(Message::Data(Record {
-                    timestamp_us,
+                    timestamp_us: (index as u64 + 1) * 10,
                     entry_name: "entry".to_string(),
                     content: Bytes::copy_from_slice(content),
-                    content_type: Some("application/ros1".to_string()),
+                    content_type: Some(content_type.to_string()),
                     labels: HashMap::new(),
                 }))
                 .await
@@ -1465,28 +1514,78 @@ mod ci_tests {
         let mut query = bucket.query("it/entry").send().await.expect("query");
         let record = query.next().await.expect("record").expect("query result");
         assert_eq!(record.content_type(), "application/x-mcap");
-        let messages = MessageReader::new(Cursor::new(record.bytes().await.expect("record bytes")))
+        let content = record.bytes().await.expect("record bytes");
+        assert!(
+            content
+                .windows(b"zstd".len())
+                .any(|window| window == b"zstd"),
+            "MCAP chunk uses configured Zstandard compression"
+        );
+        let messages = MessageReader::new(Cursor::new(content))
             .collect::<Result<Vec<_>, _>>()
             .expect("read MCAP messages");
         let schema = messages[0].channel.schema.as_ref().expect("ROS schema");
+        assert_eq!(messages.len(), payloads.len());
         assert_eq!(
             messages
                 .iter()
                 .map(|message| message.log_time)
                 .collect::<Vec<_>>(),
-            vec![10_000, 20_000]
+            (1..=payloads.len() as u64)
+                .map(|index| index * 10_000)
+                .collect::<Vec<_>>()
         );
-        assert_eq!(messages[0].channel.topic, "/chatter");
-        assert_eq!(messages[0].channel.message_encoding, "ros1");
-        assert_eq!(schema.name, "std_msgs/String");
-        assert_eq!(schema.encoding, "ros1msg");
-        assert_eq!(schema.data.as_ref(), b"string data\n");
-        assert_eq!(messages[0].data.as_ref(), b"\x05\0\0\0hello");
-        assert_eq!(messages[1].data.as_ref(), b"\x05\0\0\0world");
+        assert_eq!(messages[0].channel.topic, topic);
+        assert_eq!(messages[0].channel.message_encoding, message_encoding);
+        assert_eq!(schema.name, schema_name);
+        assert_eq!(schema.encoding, schema_encoding);
+        assert_eq!(schema.data.as_ref(), schema_data.as_bytes());
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.data.as_ref())
+                .collect::<Vec<_>>(),
+            payloads
+        );
         match bucket.read_attachments("it/entry").await {
             Ok(attachments) => assert!(!attachments.contains_key(SCHEMA_ATTACHMENT_KEY)),
             Err(err) if err.status() == ErrorCode::NotFound => {}
             Err(err) => panic!("read attachments: {err:?}"),
         }
+    }
+
+    #[cfg(feature = "ros1")]
+    #[tokio::test]
+    async fn ci_reductstore_flushes_pending_ros1_mcap_batch_on_stop() {
+        assert_ros_mcap_batch(
+            "ros1",
+            "/chatter",
+            "std_msgs/String",
+            "string data\n",
+            "application/ros1",
+            "ros1msg",
+            "ros1",
+            &[b"\x05\0\0\0hello", b"\x05\0\0\0world"],
+        )
+        .await;
+    }
+
+    #[cfg(feature = "ros2")]
+    #[tokio::test]
+    async fn ci_reductstore_flushes_pending_ros2_mcap_batch_on_stop() {
+        assert_ros_mcap_batch(
+            "cdr",
+            "/chatter",
+            "std_msgs/msg/String",
+            "string data\n",
+            "application/cdr",
+            "ros2msg",
+            "cdr",
+            &[
+                b"\0\x01\0\0\x06\0\0\0hello\0",
+                b"\0\x01\0\0\x06\0\0\0world\0",
+            ],
+        )
+        .await;
     }
 }
