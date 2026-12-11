@@ -170,7 +170,7 @@ struct McapBatch {
 }
 
 impl McapBatch {
-    fn new(entry_name: impl Into<String>, schema: McapSchema) -> Result<Self, Error> {
+    fn new(entry_name: impl Into<String>, schema: &McapSchema) -> Result<Self, Error> {
         let mut writer = Writer::new(Cursor::new(Vec::new()))?;
         let schema_id = writer.add_schema(&schema.name, schema.schema_encoding, &schema.data)?;
         let channel_id = writer.add_channel(
@@ -531,27 +531,27 @@ impl RemoteInstanceLauncher for ReductInstance {
                         match maybe_message {
                             Some(Message::Data(record)) => {
                                 let mcap_schema = if cfg.mcap.enabled {
-                                    mcap_schemas
-                                        .get(&record.entry_name)
-                                        .filter(|schema| schema.matches_content_type(record.content_type.as_deref()))
-                                        .cloned()
+                                    mcap_schemas.get(&record.entry_name).filter(|schema| {
+                                        schema.matches_content_type(record.content_type.as_deref())
+                                    })
                                 } else {
                                     None
                                 };
                                 if let Some(schema) = mcap_schema {
-                                    let entry_name = record.entry_name.clone();
-                                    let append_result = match mcap_batches.entry(entry_name.clone()) {
-                                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                            entry.get_mut().append(&record)
-                                        }
-                                        std::collections::hash_map::Entry::Vacant(entry) => {
-                                            match McapBatch::new(entry_name.clone(), schema) {
-                                                Ok(mut mcap_batch) => {
-                                                    let result = mcap_batch.append(&record);
-                                                    entry.insert(mcap_batch);
-                                                    result
-                                                }
-                                                Err(err) => Err(anyhow!("Failed to create MCAP batch: {err}")),
+                                    let append_result = if let Some(mcap_batch) =
+                                        mcap_batches.get_mut(&record.entry_name)
+                                    {
+                                        mcap_batch.append(&record)
+                                    } else {
+                                        let entry_name = record.entry_name.clone();
+                                        match McapBatch::new(entry_name.clone(), schema) {
+                                            Ok(mut mcap_batch) => {
+                                                let result = mcap_batch.append(&record);
+                                                mcap_batches.insert(entry_name, mcap_batch);
+                                                result
+                                            }
+                                            Err(err) => {
+                                                Err(anyhow!("Failed to create MCAP batch: {err}"))
                                             }
                                         }
                                     };
@@ -559,24 +559,40 @@ impl RemoteInstanceLauncher for ReductInstance {
                                     match append_result {
                                         Ok(()) => {
                                             let should_flush = mcap_batches
-                                                .get(&entry_name)
-                                                .is_some_and(|mcap_batch| mcap_batch.should_flush(&cfg));
+                                                .get(&record.entry_name)
+                                                .is_some_and(|mcap_batch| {
+                                                    mcap_batch.should_flush(&cfg)
+                                                });
                                             if should_flush {
-                                                if let Some(mcap_batch) = mcap_batches.remove(&entry_name) {
-                                                    Self::append_mcap_batch(&cfg, &mut batch, mcap_batch);
+                                                if let Some(mcap_batch) =
+                                                    mcap_batches.remove(&record.entry_name)
+                                                {
+                                                    Self::append_mcap_batch(
+                                                        &cfg,
+                                                        &mut batch,
+                                                        mcap_batch,
+                                                    );
                                                     Self::flush_batch(&bucket, &mut batch).await;
                                                 }
                                             }
                                         }
                                         Err(err) => {
-                                            if let Some(mcap_batch) = mcap_batches.remove(&entry_name) {
-                                                Self::append_mcap_batch(&cfg, &mut batch, mcap_batch);
+                                            if let Some(mcap_batch) =
+                                                mcap_batches.remove(&record.entry_name)
+                                            {
+                                                Self::append_mcap_batch(
+                                                    &cfg,
+                                                    &mut batch,
+                                                    mcap_batch,
+                                                );
                                             }
                                             warn!(
                                                 "Failed to encode ROS record for MCAP batch in entry '{}': {}; writing it as a regular record",
-                                                entry_name, err
+                                                record.entry_name, err
                                             );
-                                            if let Some(record) = Self::to_reduct_record(&cfg, record) {
+                                            if let Some(record) =
+                                                Self::to_reduct_record(&cfg, record)
+                                            {
                                                 batch.append_record(record);
                                             }
                                         }
@@ -819,7 +835,7 @@ mod unit_tests {
         assert!(schema.matches_content_type(Some("application/ros1")));
         assert!(!schema.matches_content_type(Some("application/json")));
 
-        let mut batch = McapBatch::new("chatter", schema).expect("create MCAP batch");
+        let mut batch = McapBatch::new("chatter", &schema).expect("create MCAP batch");
         batch
             .append(&Record {
                 timestamp_us: 1,
