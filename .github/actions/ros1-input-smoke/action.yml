@@ -13,6 +13,15 @@ runs:
         host_port: 8383
         log_level: DEBUG
 
+    - name: Install MCAP decompression tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v zstd >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd liblz4-tool
+        fi
+
     - name: Run ROS1 smoke test
       shell: bash
       run: |
@@ -24,6 +33,7 @@ runs:
         BUCKET="ros-it"
         BRIDGE_CFG="${GITHUB_WORKSPACE}/.github/configs/ros1_input_it.toml"
         BRIDGE_LOG="/tmp/reduct-bridge-it.log"
+        MCAP_VALIDATOR="${GITHUB_WORKSPACE}/.github/scripts/validate_mcap.py"
 
         rm -f /tmp/reduct-bridge-it.pid "$BRIDGE_LOG"
         docker rm -f "$ROS_CONTAINER" >/dev/null 2>&1 || true
@@ -35,14 +45,23 @@ runs:
 
         echo "=== [ros1-it] Starting ROS1 master ==="
         docker run -d --rm --name "$ROS_CONTAINER" --network host ros:noetic-ros-base roscore
-        sleep 5
+        for _ in $(seq 1 30); do
+          if docker logs "$ROS_CONTAINER" 2>&1 | grep -Fq "started core service"; then
+            break
+          fi
+          sleep 1
+        done
+        if ! docker logs "$ROS_CONTAINER" 2>&1 | grep -Fq "started core service"; then
+          echo "ROS1 master did not become ready"
+          docker logs "$ROS_CONTAINER" || true
+          exit 1
+        fi
 
         echo "=== [ros1-it] Starting reduct-bridge in debug mode ==="
         chmod +x "$BRIDGE_BIN"
         RUST_LOG=debug "$BRIDGE_BIN" "$BRIDGE_CFG" >"$BRIDGE_LOG" 2>&1 &
         BRIDGE_PID=$!
         echo "$BRIDGE_PID" >/tmp/reduct-bridge-it.pid
-        sleep 4
 
         echo "=== [ros1-it] Publishing ROS messages ==="
         docker run --rm --network host \
@@ -51,42 +70,48 @@ runs:
           python3 /scripts/ros1_publish.py --count 8 --period 0.2
 
         echo "=== [ros1-it] Stopping bridge and waiting for flush ==="
-        sleep 2
         kill -INT "$BRIDGE_PID"
         wait "$BRIDGE_PID"
         rm -f /tmp/reduct-bridge-it.pid
 
-        echo "=== [ros1-it] Verifying camera-raw label using ReductStore API ==="
-        bucket_json="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}")"
-        camera_ts="$(echo "$bucket_json" | jq -r '.entries[] | select(.name=="camera-raw") | .latest_record')"
-        if [[ -z "$camera_ts" || "$camera_ts" == "null" ]]; then
-          echo "camera-raw entry was not found in bucket metadata"
-          echo "$bucket_json"
-          exit 1
-        fi
-
-        camera_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw?ts=${camera_ts}")"
-        if ! echo "$camera_head" | grep -Eiq '^x-reduct-label-x:\s*.+$'; then
-          echo "x label is missing in camera-raw record headers:"
+        echo "=== [ros1-it] Polling for MCAP record ==="
+        camera_ts=""
+        camera_head=""
+        for _ in $(seq 1 30); do
+          bucket_json="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}")"
+          camera_ts="$(echo "$bucket_json" | jq -r '.entries[] | select(.name=="camera-raw") | .latest_record // empty')"
+          if [[ -n "$camera_ts" ]]; then
+            camera_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw?ts=${camera_ts}")"
+            if echo "$camera_head" | grep -Eiq '^content-type:\s*application/x-mcap\s*$'; then
+              break
+            fi
+          fi
+          sleep 1
+        done
+        if [[ -z "$camera_ts" ]] || ! echo "$camera_head" | grep -Eiq '^content-type:\s*application/x-mcap\s*$'; then
+          echo "camera-raw MCAP record was not ready"
           echo "$camera_head"
           exit 1
         fi
+        curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw?ts=${camera_ts}" > /tmp/ros1-camera.mcap
+        python3 "$MCAP_VALIDATOR" /tmp/ros1-camera.mcap \
+          --compression zstd \
+          --schema-name sensor_msgs/Image \
+          --schema-encoding ros1msg \
+          --topic /camra/raw \
+          --message-encoding ros1 \
+          --min-messages 8 \
+          --require-label-key x
 
-        echo "=== [ros1-it] Verifying ROS attachment payload ==="
-        attach_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw/\$meta")"
-        if ! echo "$attach_head" | grep -Fq 'x-reduct-label-key: $schema'; then
-          echo "Attachment key \$schema is missing in attachment headers:"
+        echo "=== [ros1-it] Verifying MCAP replaces ROS schema attachment ==="
+        attach_head="$(curl -sSI "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw/\$meta")"
+        if echo "$attach_head" | grep -Fqi 'x-reduct-label-key: $schema'; then
+          echo "Unexpected \$schema attachment for MCAP entry:"
           echo "$attach_head"
           exit 1
         fi
+        echo "=== [ros1-it] Verification passed: camera-raw contains validated MCAP ==="
 
-        attach_payload="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}/camera-raw/\$meta")"
-        if ! echo "$attach_payload" | jq -e '.encoding == "ros1" and (.schema | type == "string") and (.topic == "/camra/raw") and (.schema_name | type == "string")' >/dev/null; then
-          echo "Invalid ROS attachment payload:"
-          echo "$attach_payload"
-          exit 1
-        fi
-        echo "=== [ros1-it] Verification passed: camera-raw has x label and ROS attachment ==="
 
     - name: Print reduct-bridge logs
       if: ${{ always() }}

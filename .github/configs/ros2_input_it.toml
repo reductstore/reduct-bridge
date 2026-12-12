@@ -4,7 +4,11 @@ url = "http://127.0.0.1:8383"
 token_api = ""
 bucket = "ros2-it"
 prefix = ""
-batch_max_interval_ms = 100
+batch_max_interval_ms = 10000
+
+[remotes.reduct.local.mcap]
+enabled = true
+compression = "lz4"
 
 [inputs.ros2.ros2_local]
 node_name = "reduct_bridge_ros2_it"

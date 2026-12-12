@@ -17,6 +17,15 @@ runs:
         host_port: 8383
         log_level: DEBUG
 
+    - name: Install MCAP decompression tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v zstd >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd liblz4-tool
+        fi
+
     - name: Run ROS2 smoke test
       shell: bash
       run: |
@@ -34,6 +43,7 @@ runs:
         ROS2_PUB_LOG="/tmp/reduct-bridge-ros2-pub.log"
         ROS2_WARMUP_LOG="/tmp/reduct-bridge-ros2-warmup.log"
         ROS2_PUBLISHER_SCRIPT="${GITHUB_WORKSPACE}/.github/scripts/ros2_publish.py"
+        MCAP_VALIDATOR="${GITHUB_WORKSPACE}/.github/scripts/validate_mcap.py"
 
         rm -f /tmp/reduct-bridge-ros2-it.pid "$BRIDGE_LOG" "$ROS2_PUB_LOG" "$ROS2_WARMUP_LOG"
 
@@ -95,53 +105,45 @@ runs:
         fi
         rm -f /tmp/reduct-bridge-ros2-it.pid
 
-        echo "=== [ros2-it] Verifying chatter label using ReductStore API ==="
-        bucket_json="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}")"
-        chatter_ts="$(echo "$bucket_json" | jq -r '.entries[] | select(.name=="chatter") | .latest_record')"
-        if [[ -z "$chatter_ts" || "$chatter_ts" == "null" ]]; then
-          echo "chatter entry was not found in bucket metadata"
-          echo "$bucket_json"
-          exit 1
-        fi
-
-        chatter_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter?ts=${chatter_ts}")"
-        if ! echo "$chatter_head" | grep -Eiq '^content-type:\s*application/cdr\s*$'; then
-          echo "Unexpected content type in chatter record headers:"
+        echo "=== [ros2-it] Polling for MCAP record ==="
+        chatter_ts=""
+        chatter_head=""
+        for _ in $(seq 1 30); do
+          bucket_json="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}")"
+          chatter_ts="$(echo "$bucket_json" | jq -r '.entries[] | select(.name=="chatter") | .latest_record // empty')"
+          if [[ -n "$chatter_ts" ]]; then
+            chatter_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter?ts=${chatter_ts}")"
+            if echo "$chatter_head" | grep -Eiq '^content-type:\s*application/x-mcap\s*$'; then
+              break
+            fi
+          fi
+          sleep 1
+        done
+        if [[ -z "$chatter_ts" ]] || ! echo "$chatter_head" | grep -Eiq '^content-type:\s*application/x-mcap\s*$'; then
+          echo "chatter MCAP record was not ready"
           echo "$chatter_head"
           exit 1
         fi
-        if ! echo "$chatter_head" | grep -Eiq '^x-reduct-label-message:\s*hello_ros2\s*$'; then
-          echo "message label is missing in chatter record headers:"
-          echo "$chatter_head"
-          exit 1
-        fi
-        if ! echo "$chatter_head" | grep -Eiq '^x-reduct-label-source:\s*ros2\s*$'; then
-          echo "source label is missing in chatter record headers:"
-          echo "$chatter_head"
-          exit 1
-        fi
+        curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter?ts=${chatter_ts}" > /tmp/ros2-chatter.mcap
+        python3 "$MCAP_VALIDATOR" /tmp/ros2-chatter.mcap \
+          --compression lz4 \
+          --schema-name std_msgs/msg/String \
+          --schema-encoding ros2msg \
+          --topic /chatter \
+          --message-encoding cdr \
+          --min-messages 8 \
+          --payload-substring hello_ros2 \
+          --require-label source=ros2 \
+          --require-label message=hello_ros2
 
-        chatter_size="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter?ts=${chatter_ts}" | wc -c)"
-        if [[ "$chatter_size" -le 0 ]]; then
-          echo "ROS2 CDR payload is empty"
-          exit 1
-        fi
-
-        echo "=== [ros2-it] Verifying ROS attachment payload ==="
-        attach_head="$(curl -sfI "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter/\$meta")"
-        if ! echo "$attach_head" | grep -Fq 'x-reduct-label-key: $schema'; then
-          echo "Attachment key \$schema is missing in attachment headers:"
+        echo "=== [ros2-it] Verifying MCAP replaces ROS schema attachment ==="
+        attach_head="$(curl -sSI "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter/\$meta")"
+        if echo "$attach_head" | grep -Fqi 'x-reduct-label-key: $schema'; then
+          echo "Unexpected \$schema attachment for MCAP entry:"
           echo "$attach_head"
           exit 1
         fi
-
-        attach_payload="$(curl -sf "${REDUCT_URL}/api/v1/b/${BUCKET}/chatter/\$meta")"
-        if ! echo "$attach_payload" | jq -e '.encoding == "cdr" and (.schema | type == "string") and (.topic == "/chatter") and (.schema_name == "std_msgs/msg/String")' >/dev/null; then
-          echo "Invalid ROS2 attachment payload:"
-          echo "$attach_payload"
-          exit 1
-        fi
-        echo "=== [ros2-it] Verification passed: chatter has message label and ROS attachment ==="
+        echo "=== [ros2-it] Verification passed: chatter contains validated MCAP ==="
 
     - name: Print reduct-bridge logs
       if: ${{ always() }}

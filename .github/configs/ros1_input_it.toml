@@ -4,7 +4,11 @@ url = "http://127.0.0.1:8383"
 token_api = ""
 bucket = "ros-it"
 prefix = ""
-batch_max_interval_ms = 100
+batch_max_interval_ms = 10000
+
+[remotes.reduct.local.mcap]
+enabled = true
+compression = "zstd"
 
 [inputs.ros.ros_local]
 uri = "http://127.0.0.1:11311"

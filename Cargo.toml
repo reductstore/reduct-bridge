@@ -51,6 +51,7 @@ prost-reflect = { version = "0.14", features = ["serde"] }
 prost = { version = "0.13" }
 base64 = { version = "0.22" }
 bytesize = { version = "2", features = ["serde"] }
+mcap = "0.26"
 reqwest = { version = "0.13.3", optional = true, features = ["json", "rustls"] }
 
 [dev-dependencies]
