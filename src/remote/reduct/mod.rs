@@ -23,13 +23,18 @@ use crate::runtime::ComponentRuntime;
 use anyhow::{Error, anyhow, bail};
 use bytesize::ByteSize;
 use log::{debug, info, warn};
-use mcap::{Compression, WriteOptions, Writer, records::MessageHeader};
+use mcap::{
+    Compression, WriteOptions, Writer,
+    records::{MessageHeader, Metadata},
+};
 use reduct_rs::{
     Bucket, ErrorCode, QuotaType, RecordBuilder, ReductClient, WriteRecordBatchBuilder,
 };
 use serde::Deserialize;
 #[cfg(any(feature = "ros1", feature = "ros2"))]
 use serde_json::Value;
+#[cfg(any(feature = "ros1", feature = "ros2"))]
+use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use tokio::sync::mpsc::channel;
@@ -185,6 +190,7 @@ struct McapBatch {
     record_count: usize,
     payload_size: usize,
     sequence: u32,
+    labels: BTreeMap<u32, BTreeMap<String, String>>,
 }
 
 impl McapBatch {
@@ -212,6 +218,7 @@ impl McapBatch {
             record_count: 0,
             payload_size: 0,
             sequence: 0,
+            labels: BTreeMap::new(),
         })
     }
 
@@ -229,6 +236,16 @@ impl McapBatch {
             },
             &record.content,
         )?;
+        if !record.labels.is_empty() {
+            self.labels.insert(
+                self.sequence,
+                record
+                    .labels
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
+        }
         self.timestamp_us.get_or_insert(record.timestamp_us);
         self.record_count += 1;
         self.payload_size = self.payload_size.saturating_add(record.content.len());
@@ -241,6 +258,19 @@ impl McapBatch {
     }
 
     fn finish(mut self) -> Result<Record, Error> {
+        if !self.labels.is_empty() {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("format".to_string(), "application/json".to_string());
+            metadata.insert(
+                "index".to_string(),
+                serde_json::to_string(&self.labels)
+                    .map_err(|err| anyhow!("Failed to encode MCAP record labels: {err}"))?,
+            );
+            self.writer.write_metadata(&Metadata {
+                name: "reduct.record_labels".to_string(),
+                metadata,
+            })?;
+        }
         self.writer.finish()?;
         Ok(Record {
             timestamp_us: self
@@ -309,6 +339,9 @@ impl ReductInstance {
             .join("/");
 
         if entry.is_empty() { None } else { Some(entry) }
+    }
+    fn batch_reached_limits(cfg: &RemoteConfig, record_count: usize, size: usize) -> bool {
+        record_count >= cfg.batch_max_records || size >= cfg.batch_max_size_bytes
     }
 
     fn to_reduct_record(cfg: &RemoteConfig, record: Record) -> Option<reduct_rs::Record> {
@@ -390,6 +423,9 @@ impl ReductInstance {
     ) {
         for (_, mcap_batch) in std::mem::take(mcap_batches) {
             Self::append_mcap_batch(cfg, batch, mcap_batch);
+            if Self::batch_reached_limits(cfg, batch.record_count(), batch.size()) {
+                Self::flush_batch(bucket, batch).await;
+            }
         }
         Self::flush_batch(bucket, batch).await;
     }
@@ -526,6 +562,9 @@ impl RemoteInstanceLauncher for ReductInstance {
             let mut mcap_batches = HashMap::<String, McapBatch>::new();
             #[cfg(any(feature = "ros1", feature = "ros2"))]
             let mut mcap_schemas = HashMap::<String, McapSchema>::new();
+            #[cfg(any(feature = "ros1", feature = "ros2"))]
+            let mut mcap_fallback_entries = HashSet::<String>::new();
+
             #[cfg(not(any(feature = "ros1", feature = "ros2")))]
             let mcap_schemas = HashMap::<String, McapSchema>::new();
             let mut flush_ticker = interval(Duration::from_millis(cfg.batch_max_interval_ms));
@@ -614,6 +653,10 @@ impl RemoteInstanceLauncher for ReductInstance {
                                                     mcap_batch,
                                                 );
                                             }
+                                            #[cfg(any(feature = "ros1", feature = "ros2"))]
+                                            if cfg.mcap.enabled {
+                                                mcap_fallback_entries.insert(record.entry_name.clone());
+                                            }
                                             warn!(
                                                 "Failed to encode ROS record for MCAP batch in entry '{}': {}; writing it as a regular record",
                                                 record.entry_name, err
@@ -625,12 +668,22 @@ impl RemoteInstanceLauncher for ReductInstance {
                                             }
                                         }
                                     }
-                                } else if let Some(record) = Self::to_reduct_record(&cfg, record) {
-                                    batch.append_record(record);
-                                    if batch.record_count() >= cfg.batch_max_records
-                                        || batch.size() >= cfg.batch_max_size_bytes
-                                    {
-                                        Self::flush_batch(&bucket, &mut batch).await;
+                                } else {
+                                    #[cfg(any(feature = "ros1", feature = "ros2"))]
+                                    let fallback_entry_name = record.entry_name.clone();
+                                    if let Some(record) = Self::to_reduct_record(&cfg, record) {
+                                        #[cfg(any(feature = "ros1", feature = "ros2"))]
+                                        if cfg.mcap.enabled {
+                                            mcap_fallback_entries.insert(fallback_entry_name);
+                                        }
+                                        batch.append_record(record);
+                                        if Self::batch_reached_limits(
+                                            &cfg,
+                                            batch.record_count(),
+                                            batch.size(),
+                                        ) {
+                                            Self::flush_batch(&bucket, &mut batch).await;
+                                        }
                                     }
                                 }
                             }
@@ -645,7 +698,17 @@ impl RemoteInstanceLauncher for ReductInstance {
                                                 Self::append_mcap_batch(&cfg, &mut batch, mcap_batch);
                                                 Self::flush_batch(&bucket, &mut batch).await;
                                             }
-                                            mcap_schemas.insert(entry_name, schema);
+                                            mcap_schemas.insert(entry_name.clone(), schema);
+                                        }
+                                        if mcap_fallback_entries.contains(&entry_name) {
+                                            let attachment =
+                                                Self::resolve_attachment_key(&cfg, &bucket, attachment).await;
+                                            Self::write_attachment(&cfg, &bucket, &attachment).await;
+                                            Self::update_attachment_cache(
+                                                &cfg,
+                                                &mut attachment_cache,
+                                                &attachment,
+                                            );
                                         }
                                         continue;
                                     }
@@ -861,6 +924,7 @@ mod unit_tests {
     use bytes::Bytes;
     use bytesize::ByteSize;
     use mcap::io::MessageReader;
+    use mcap::read::{Summary, metadata};
     use reduct_rs::QuotaType;
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -885,7 +949,7 @@ mod unit_tests {
                 entry_name: "chatter".to_string(),
                 content: Bytes::from_static(b"\x05\0\0\0hello"),
                 content_type: Some("application/ros1".to_string()),
-                labels: HashMap::new(),
+                labels: HashMap::from([("frame".to_string(), "base".to_string())]),
             })
             .expect("append first sample");
         batch
@@ -894,12 +958,12 @@ mod unit_tests {
                 entry_name: "chatter".to_string(),
                 content: Bytes::from_static(b"\x05\0\0\0world"),
                 content_type: Some("application/ros1".to_string()),
-                labels: HashMap::new(),
+                labels: HashMap::from([("frame".to_string(), "tip".to_string())]),
             })
             .expect("append second sample");
 
         let record = batch.finish().expect("finish MCAP batch");
-        let messages = MessageReader::new(Cursor::new(record.content))
+        let messages = MessageReader::new(Cursor::new(record.content.clone()))
             .collect::<Result<Vec<_>, _>>()
             .expect("read MCAP messages");
 
@@ -916,6 +980,29 @@ mod unit_tests {
         assert_eq!(schema.data.as_ref(), b"string data\n");
         assert_eq!(messages[0].data.as_ref(), b"\x05\0\0\0hello");
         assert_eq!(messages[1].data.as_ref(), b"\x05\0\0\0world");
+        let summary = Summary::read(&record.content)
+            .expect("read MCAP summary")
+            .expect("MCAP summary");
+        let labels_metadata = summary
+            .metadata_indexes
+            .iter()
+            .map(|index| metadata(&record.content, index).expect("read metadata"))
+            .find(|metadata| metadata.name == "reduct.record_labels")
+            .expect("record labels metadata");
+        assert_eq!(
+            labels_metadata.metadata.get("format").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                labels_metadata.metadata.get("index").expect("label index")
+            )
+            .expect("decode label index"),
+            serde_json::json!({
+                "0": {"frame": "base"},
+                "1": {"frame": "tip"}
+            })
+        );
     }
 
     #[test]
@@ -993,6 +1080,15 @@ mod unit_tests {
             err.to_string().contains("must be greater than 0"),
             "unexpected error: {err}"
         );
+    }
+    #[test]
+    fn reduct_batch_limit_check_is_incremental() {
+        let mut cfg = base_remote_config(None);
+        cfg.batch_max_records = 2;
+        cfg.batch_max_size_bytes = 10;
+        assert!(ReductInstance::batch_reached_limits(&cfg, 1, 10));
+        assert!(ReductInstance::batch_reached_limits(&cfg, 2, 0));
+        assert!(!ReductInstance::batch_reached_limits(&cfg, 1, 0));
     }
 }
 
@@ -1552,6 +1648,69 @@ mod ci_tests {
             Err(err) if err.status() == ErrorCode::NotFound => {}
             Err(err) => panic!("read attachments: {err:?}"),
         }
+    }
+
+    #[cfg(feature = "ros1")]
+    #[tokio::test]
+    async fn ci_reductstore_preserves_schema_after_ros1_pre_schema_record() {
+        let suffix = unique_suffix();
+        let bucket_name = format!("it-{suffix}");
+        let url = reductstore_url();
+        let client = reductstore_client().await;
+        client
+            .create_bucket(&bucket_name)
+            .exist_ok(true)
+            .send()
+            .await
+            .expect("create bucket");
+
+        let mut cfg = remote_config(url, bucket_name.clone(), None, 300_000);
+        cfg.mcap.enabled = true;
+        let runtime = ReductInstance::new(cfg)
+            .launch()
+            .await
+            .expect("launch remote");
+        runtime
+            .tx
+            .send(Message::Data(Record {
+                timestamp_us: 1,
+                entry_name: "entry".to_string(),
+                content: Bytes::from_static(b"raw-before-schema"),
+                content_type: Some("application/ros1".to_string()),
+                labels: HashMap::new(),
+            }))
+            .await
+            .expect("send pre-schema data");
+        runtime
+            .tx
+            .send(Message::Attachment(Attachment {
+                entry_name: "entry".to_string(),
+                key: SCHEMA_ATTACHMENT_KEY.to_string(),
+                payload: json!({
+                    "encoding": "ros1",
+                    "schema": "string data\n",
+                    "topic": "/chatter",
+                    "schema_name": "std_msgs/String",
+                }),
+            }))
+            .await
+            .expect("send schema attachment");
+        runtime.tx.send(Message::Stop).await.expect("send stop");
+        runtime.task.await.expect("join remote");
+
+        let bucket = client.get_bucket(&bucket_name).await.expect("get bucket");
+        let mut query = bucket.query("it/entry").send().await.expect("query");
+        let record = query.next().await.expect("record").expect("query result");
+        assert_eq!(record.content_type(), "application/ros1");
+        assert_eq!(
+            record.bytes().await.expect("record bytes"),
+            Bytes::from_static(b"raw-before-schema")
+        );
+        let attachments = bucket
+            .read_attachments("it/entry")
+            .await
+            .expect("read schema attachment");
+        assert!(attachments.contains_key(SCHEMA_ATTACHMENT_KEY));
     }
 
     #[cfg(feature = "ros1")]

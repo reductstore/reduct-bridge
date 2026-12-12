@@ -66,6 +66,7 @@ quota_size = "1GB"
 - Each MCAP file embeds the ROS message schema and serialized payloads with their original sample timestamps.
 - Set `mcap.compression` to `zstd` or `lz4` to compress MCAP chunks. Omit it for no compression.
 - When MCAP is enabled, ROS schemas are embedded in MCAP files instead of stored as ReductStore attachments.
+- Pipeline labels are stored in the MCAP `reduct.record_labels` metadata index by message sequence.
 - Records received before their ROS schema, and non-ROS records, continue to be stored directly.
 - `attachments_resend_interval_ms` defaults to `300000` (enabled). Set it to `0` to disable periodic attachment resend.
 - The resend loop writes only missing attachment keys for entries already observed by this running bridge instance.

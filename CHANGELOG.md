@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- ReductStore remotes can batch ROS records into optionally compressed, self-contained MCAP files, [PR-79](https://github.com/reductstore/reduct-bridge/pull/79).
+- ReductStore remotes can batch ROS records into optionally compressed, self-contained MCAP files with pipeline labels, [PR-79](https://github.com/reductstore/reduct-bridge/pull/79).
 
 ## 0.5.7 - 2026-11-12
 
